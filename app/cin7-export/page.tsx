@@ -9,6 +9,7 @@ import {
   type Cin7Row,
   type CompanyMismatch,
   type Cin7SourceOrder,
+  type Cin7Customer,
 } from "@/lib/cin7";
 
 interface ExportResponse {
@@ -21,13 +22,21 @@ interface ExportResponse {
   statuses: string[];
 }
 
-/** What the API returns for a single date window. */
+/** What the orders API returns for a single date window. */
 interface WindowResponse {
   orders: Cin7SourceOrder[];
   ordersScanned: number;
   rangeLabel: string;
   error?: string;
 }
+
+/** What the customers API returns for a batch of ids. */
+interface CustomersResponse {
+  customers: Cin7Customer[];
+  error?: string;
+}
+
+const CUSTOMER_BATCH = 100; // WooCommerce `include` cap per request
 
 /** Turn an HTTP failure into a specific, actionable message. */
 function describeExportError(status: number, apiError: string | undefined, raw: string): string {
@@ -86,7 +95,7 @@ export default function Cin7ExportPage() {
   const [from, setFrom] = useState(defaults.from);
   const [to, setTo] = useState(defaults.to);
   const [loading, setLoading] = useState(false);
-  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
+  const [progress, setProgress] = useState<string>("");
   const [error, setError] = useState("");
   const [result, setResult] = useState<ExportResponse | null>(null);
 
@@ -131,25 +140,32 @@ export default function Cin7ExportPage() {
     setLoading(true);
     setError("");
     setResult(null);
+    setProgress("");
 
-    // Fetch one calendar month at a time so no single request risks the
-    // serverless time limit, then dedupe + build across the whole range here.
-    const chunks = monthlyChunks(from, to);
-    setProgress({ done: 0, total: chunks.length });
+    const networkFail = () =>
+      setError(
+        "Couldn't reach the server — a request failed before any response. Check you're on the live site and signed in, then try again.",
+      );
 
     try {
-      const allOrders: Cin7SourceOrder[] = [];
+      // --- Phase 1: find customers with a processing order in the range. ---
+      // Fetch one calendar month at a time so no single request risks the
+      // serverless time limit.
+      const chunks = monthlyChunks(from, to);
       let ordersScanned = 0;
+      // Registered customers: keep the most recent order (for guest fallback
+      // we also keep the order's own billing/shipping).
+      const registeredIds = new Set<number>();
+      const guestOrders = new Map<string, Cin7SourceOrder>(); // keyed by email, latest kept
 
       for (let i = 0; i < chunks.length; i++) {
         const c = chunks[i];
+        setProgress(`Fetching orders — month ${i + 1}/${chunks.length}…`);
         const res = await fetch("/api/cin7-export", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ from: c.from, to: c.to }),
         });
-        // Read as text first so a non-JSON response (404 page, gateway
-        // timeout, etc.) gives a useful message instead of a parse failure.
         const raw = await res.text();
         let data: WindowResponse | null = null;
         try {
@@ -161,25 +177,71 @@ export default function Cin7ExportPage() {
           setError(describeExportError(res.status, data?.error, raw));
           return;
         }
-        allOrders.push(...data.orders);
         ordersScanned += data.ordersScanned ?? data.orders.length;
-        setProgress({ done: i + 1, total: chunks.length });
+        for (const o of data.orders) {
+          if (o.customerId && o.customerId > 0) {
+            registeredIds.add(o.customerId);
+          } else {
+            const key = (o.email || "").trim().toLowerCase();
+            if (!key) continue; // no identity → can't export
+            const existing = guestOrders.get(key);
+            if (!existing || o.dateCreated > existing.dateCreated) guestOrders.set(key, o);
+          }
+        }
       }
 
-      const built = buildCin7Export(allOrders);
+      // --- Phase 2: fetch each registered customer's saved-address book. ---
+      const ids = [...registeredIds];
+      const customers: Cin7Customer[] = [];
+      const batches = Math.ceil(ids.length / CUSTOMER_BATCH) || 0;
+      for (let b = 0; b < batches; b++) {
+        setProgress(`Fetching saved addresses — batch ${b + 1}/${batches}…`);
+        const slice = ids.slice(b * CUSTOMER_BATCH, (b + 1) * CUSTOMER_BATCH);
+        const res = await fetch("/api/cin7-export/customers", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ids: slice }),
+        });
+        const raw = await res.text();
+        let data: CustomersResponse | null = null;
+        try {
+          data = raw ? (JSON.parse(raw) as CustomersResponse) : null;
+        } catch {
+          data = null;
+        }
+        if (!res.ok || !data || !Array.isArray(data.customers)) {
+          setError(describeExportError(res.status, data?.error, raw));
+          return;
+        }
+        customers.push(...data.customers);
+      }
+
+      // Guests have no account/saved addresses → use their order's addresses.
+      for (const o of guestOrders.values()) {
+        customers.push({
+          customerId: 0,
+          email: o.email,
+          billing: [o.billing],
+          shipping: [o.shipping],
+          defaultBilling: 0,
+          defaultShipping: 0,
+        });
+      }
+
+      setProgress("Building CSV…");
+      const built = buildCin7Export(customers);
       setResult({
         ...built,
+        skippedNoIdentity: 0,
         ordersScanned,
         rangeLabel: `${from} → ${to}`,
         statuses: ["processing"],
       });
     } catch {
-      setError(
-        "Couldn't reach the server — a request failed before any response. Check you're on the live site and signed in, then try again.",
-      );
+      networkFail();
     } finally {
       setLoading(false);
-      setProgress(null);
+      setProgress("");
     }
   }
 
@@ -258,11 +320,7 @@ export default function Cin7ExportPage() {
               disabled={loading || rangeInvalid}
               className="inline-flex items-center gap-2 rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700 disabled:opacity-40"
             >
-              {loading
-                ? progress
-                  ? `Fetching month ${progress.done}/${progress.total}…`
-                  : "Building…"
-                : "Generate export"}
+              {loading ? progress || "Working…" : "Generate export"}
             </button>
           </div>
           {rangeInvalid && (
