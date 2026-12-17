@@ -90,6 +90,40 @@ export default function Cin7ExportPage() {
   const [error, setError] = useState("");
   const [result, setResult] = useState<ExportResponse | null>(null);
 
+  // Temporary diagnostic: inspect one customer's raw WooCommerce API record.
+  const [inspectQuery, setInspectQuery] = useState("");
+  const [inspectLoading, setInspectLoading] = useState(false);
+  const [inspectError, setInspectError] = useState("");
+  const [inspectResult, setInspectResult] = useState<unknown>(null);
+
+  async function inspectCustomer() {
+    const q = inspectQuery.trim();
+    if (!q) return;
+    setInspectLoading(true);
+    setInspectError("");
+    setInspectResult(null);
+    const param = q.includes("@") ? `email=${encodeURIComponent(q)}` : `id=${encodeURIComponent(q)}`;
+    try {
+      const res = await fetch(`/api/cin7-export/inspect-customer?${param}`);
+      const raw = await res.text();
+      let data: any = null;
+      try {
+        data = raw ? JSON.parse(raw) : null;
+      } catch {
+        data = null;
+      }
+      if (!res.ok || !data) {
+        setInspectError(data?.error ?? `Lookup failed (${res.status}).${raw ? ` ${raw.slice(0, 160)}` : ""}`);
+        return;
+      }
+      setInspectResult(data);
+    } catch {
+      setInspectError("Couldn't reach the server for the lookup.");
+    } finally {
+      setInspectLoading(false);
+    }
+  }
+
   const rangeInvalid = !from || !to || from > to;
 
   async function generate() {
@@ -310,6 +344,41 @@ export default function Cin7ExportPage() {
             </section>
           </>
         )}
+
+        {/* Temporary diagnostic — check whether the Saved Addresses plugin's
+            addresses are reachable via the WooCommerce API. */}
+        <section className="mt-8 rounded-lg border border-dashed border-slate-300 bg-slate-50 p-4">
+          <h2 className="text-sm font-semibold text-slate-700">Diagnostic: inspect a customer</h2>
+          <p className="mt-1 text-xs text-slate-500">
+            Temporary tool. Enter a WooCommerce customer ID or billing email to dump their raw API record, so we
+            can see whether the “Saved Addresses” plugin exposes extra addresses via the API (look under{" "}
+            <code>addressishMeta</code> / <code>metaKeys</code>).
+          </p>
+          <div className="mt-3 flex flex-wrap gap-2">
+            <input
+              type="text"
+              value={inspectQuery}
+              onChange={(e) => setInspectQuery(e.target.value)}
+              onKeyDown={(e) => e.key === "Enter" && inspectCustomer()}
+              placeholder="customer ID or email@example.com"
+              className="min-w-[240px] flex-1 rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-900"
+            />
+            <button
+              type="button"
+              onClick={inspectCustomer}
+              disabled={inspectLoading || !inspectQuery.trim()}
+              className="rounded-md bg-slate-900 px-4 py-1.5 text-sm font-medium text-white hover:bg-slate-700 disabled:opacity-40"
+            >
+              {inspectLoading ? "Looking up…" : "Inspect"}
+            </button>
+          </div>
+          {inspectError && <p className="mt-2 text-sm text-red-600">{inspectError}</p>}
+          {inspectResult != null && (
+            <pre className="mt-3 max-h-96 overflow-auto rounded-md border border-slate-200 bg-white p-3 text-xs text-slate-700">
+              {JSON.stringify(inspectResult, null, 2)}
+            </pre>
+          )}
+        </section>
       </div>
     </main>
   );
