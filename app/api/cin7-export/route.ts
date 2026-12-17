@@ -9,7 +9,7 @@
 
 import { NextResponse } from "next/server";
 import { getConfig, dateWindow, WooError } from "@/lib/woocommerce";
-import { buildCin7Export, type Cin7SourceOrder, type Cin7Address } from "@/lib/cin7";
+import type { Cin7SourceOrder, Cin7Address } from "@/lib/cin7";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -123,10 +123,11 @@ export async function POST(req: Request) {
       shipping: toAddress(o.shipping),
     }));
 
-    const result = buildCin7Export(orders);
-
+    // Return the reduced orders for this window; the client stitches windows
+    // together and builds the CSV, so each request stays under the function's
+    // time limit regardless of the total range.
     return NextResponse.json({
-      ...result,
+      orders,
       ordersScanned: raw.length,
       rangeLabel: win.label,
       statuses: statusList.split(","),

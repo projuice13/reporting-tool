@@ -3,7 +3,13 @@
 import Link from "next/link";
 import { useMemo, useState } from "react";
 import LogoutButton from "@/components/LogoutButton";
-import { cin7RowsToCsv, type Cin7Row, type CompanyMismatch } from "@/lib/cin7";
+import {
+  buildCin7Export,
+  cin7RowsToCsv,
+  type Cin7Row,
+  type CompanyMismatch,
+  type Cin7SourceOrder,
+} from "@/lib/cin7";
 
 interface ExportResponse {
   rows: Cin7Row[];
@@ -13,6 +19,14 @@ interface ExportResponse {
   ordersScanned: number;
   rangeLabel: string;
   statuses: string[];
+}
+
+/** What the API returns for a single date window. */
+interface WindowResponse {
+  orders: Cin7SourceOrder[];
+  ordersScanned: number;
+  rangeLabel: string;
+  error?: string;
 }
 
 /** Turn an HTTP failure into a specific, actionable message. */
@@ -38,6 +52,27 @@ function ymd(d: Date): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
+function utcYmd(d: Date): string {
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
+}
+
+/** Split an inclusive [from, to] range into per-calendar-month windows. */
+function monthlyChunks(from: string, to: string): { from: string; to: string }[] {
+  const chunks: { from: string; to: string }[] = [];
+  let cur = from;
+  // Guard against a pathological loop; a range is at most a few hundred months.
+  for (let i = 0; cur <= to && i < 600; i++) {
+    const d = new Date(`${cur}T00:00:00Z`);
+    const monthEnd = utcYmd(new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)));
+    const chunkEnd = monthEnd < to ? monthEnd : to;
+    chunks.push({ from: cur, to: chunkEnd });
+    const next = new Date(`${chunkEnd}T00:00:00Z`);
+    next.setUTCDate(next.getUTCDate() + 1);
+    cur = utcYmd(next);
+  }
+  return chunks;
+}
+
 /** Default range = the whole previous calendar month. */
 function previousMonthRange(): { from: string; to: string } {
   const now = new Date();
@@ -51,6 +86,7 @@ export default function Cin7ExportPage() {
   const [from, setFrom] = useState(defaults.from);
   const [to, setTo] = useState(defaults.to);
   const [loading, setLoading] = useState(false);
+  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
   const [error, setError] = useState("");
   const [result, setResult] = useState<ExportResponse | null>(null);
 
@@ -61,32 +97,55 @@ export default function Cin7ExportPage() {
     setLoading(true);
     setError("");
     setResult(null);
+
+    // Fetch one calendar month at a time so no single request risks the
+    // serverless time limit, then dedupe + build across the whole range here.
+    const chunks = monthlyChunks(from, to);
+    setProgress({ done: 0, total: chunks.length });
+
     try {
-      const res = await fetch("/api/cin7-export", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ from, to }),
+      const allOrders: Cin7SourceOrder[] = [];
+      let ordersScanned = 0;
+
+      for (let i = 0; i < chunks.length; i++) {
+        const c = chunks[i];
+        const res = await fetch("/api/cin7-export", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ from: c.from, to: c.to }),
+        });
+        // Read as text first so a non-JSON response (404 page, gateway
+        // timeout, etc.) gives a useful message instead of a parse failure.
+        const raw = await res.text();
+        let data: WindowResponse | null = null;
+        try {
+          data = raw ? (JSON.parse(raw) as WindowResponse) : null;
+        } catch {
+          data = null;
+        }
+        if (!res.ok || !data || !Array.isArray(data.orders)) {
+          setError(describeExportError(res.status, data?.error, raw));
+          return;
+        }
+        allOrders.push(...data.orders);
+        ordersScanned += data.ordersScanned ?? data.orders.length;
+        setProgress({ done: i + 1, total: chunks.length });
+      }
+
+      const built = buildCin7Export(allOrders);
+      setResult({
+        ...built,
+        ordersScanned,
+        rangeLabel: `${from} → ${to}`,
+        statuses: ["processing"],
       });
-      // Read as text first so a non-JSON response (404 page, gateway timeout,
-      // etc.) gives a useful message instead of a generic parse failure.
-      const raw = await res.text();
-      let data: (ExportResponse & { error?: string }) | null = null;
-      try {
-        data = raw ? JSON.parse(raw) : null;
-      } catch {
-        data = null; // not JSON
-      }
-      if (!res.ok || !data) {
-        setError(describeExportError(res.status, data?.error, raw));
-        return;
-      }
-      setResult(data as ExportResponse);
     } catch {
       setError(
-        "Couldn't reach the server — the request failed before any response. Check you're on the live site and signed in, then try again.",
+        "Couldn't reach the server — a request failed before any response. Check you're on the live site and signed in, then try again.",
       );
     } finally {
       setLoading(false);
+      setProgress(null);
     }
   }
 
@@ -165,7 +224,11 @@ export default function Cin7ExportPage() {
               disabled={loading || rangeInvalid}
               className="inline-flex items-center gap-2 rounded-md bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-700 disabled:opacity-40"
             >
-              {loading ? "Building…" : "Generate export"}
+              {loading
+                ? progress
+                  ? `Fetching month ${progress.done}/${progress.total}…`
+                  : "Building…"
+                : "Generate export"}
             </button>
           </div>
           {rangeInvalid && (
