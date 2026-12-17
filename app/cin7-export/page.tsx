@@ -15,6 +15,25 @@ interface ExportResponse {
   statuses: string[];
 }
 
+/** Turn an HTTP failure into a specific, actionable message. */
+function describeExportError(status: number, apiError: string | undefined, raw: string): string {
+  if (apiError) return apiError; // our own JSON error — use it verbatim
+  switch (status) {
+    case 401:
+      return "Your session has expired (401). Refresh the page to sign in again.";
+    case 404:
+      return "Export endpoint not found (404) — this deployment is likely an older build without this tool yet. Promote/redeploy the latest build to production, then retry.";
+    case 408:
+    case 502:
+    case 504:
+      return "The export timed out fetching orders from WooCommerce. Try a shorter date range.";
+    case 500:
+      return "Server error (500) — likely a WooCommerce config or fetch problem. Check the Vercel env vars and logs.";
+    default:
+      return `Export failed (${status}).${raw ? ` ${raw.slice(0, 160)}` : ""}`;
+  }
+}
+
 function ymd(d: Date): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
@@ -48,14 +67,24 @@ export default function Cin7ExportPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ from, to }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data?.error ?? `Export failed (${res.status}).`);
+      // Read as text first so a non-JSON response (404 page, gateway timeout,
+      // etc.) gives a useful message instead of a generic parse failure.
+      const raw = await res.text();
+      let data: (ExportResponse & { error?: string }) | null = null;
+      try {
+        data = raw ? JSON.parse(raw) : null;
+      } catch {
+        data = null; // not JSON
+      }
+      if (!res.ok || !data) {
+        setError(describeExportError(res.status, data?.error, raw));
         return;
       }
       setResult(data as ExportResponse);
     } catch {
-      setError("Network error building the export.");
+      setError(
+        "Couldn't reach the server — the request failed before any response. Check you're on the live site and signed in, then try again.",
+      );
     } finally {
       setLoading(false);
     }
