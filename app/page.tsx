@@ -225,6 +225,12 @@ export default function Home() {
             >
               Cohort dashboard →
             </Link>
+            <Link
+              href="/cin7-export"
+              className="whitespace-nowrap rounded-md border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-700 hover:bg-slate-50"
+            >
+              Cin7 export →
+            </Link>
             <LogoutButton />
           </div>
         </div>
